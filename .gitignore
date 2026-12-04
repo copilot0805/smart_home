@@ -2,4 +2,5 @@ Debug/
 Release/
 .metadata/
 language.settings.xml
-secrets.h
+.pio/
+.vscode/
