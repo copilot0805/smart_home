@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <string.h>
 #include "app_ui.h"
+#include "app_alarm.h"
 #include "app_door.h"
 #include "drv_lcd.h"
 #include "drv_keys16.h"
@@ -106,10 +107,20 @@ static void build_main(void)
   } else if (typed >= 0) {
     put(13, 1, LCD_CYAN, "(# xac nhan, * xoa)");
     put(14, 1, LCD_CYAN, "Nhap ma cua: %s", stars((uint8_t)typed));
+  } else if (alarm_state() == ALARM_FIRE) {
+    put(14, 1, LCD_RED, alarm_is_muted() ? "BAO CHAY! (da tat coi)" : "BAO CHAY! Bam B tat coi");
+  } else if (alarm_state() == ALARM_GAS) {
+    put(14, 1, LCD_RED, alarm_is_muted() ? "RO RI GAS! (da tat coi)" : "RO RI GAS! Bam B tat coi");
+  } else if (alarm_state() == ALARM_WARN) {
+    put(14, 1, LCD_YELLOW, "CANH BAO: Nhiet/Gas/Khoi cao");
   } else if (!store_ok()) {
     put(14, 1, LCD_RED, "LOI EEPROM!");
   } else if (!rc_ok) {
     put(14, 1, LCD_RED, "LOI dau doc the RC522!");
+  } else if (alarm_state() == ALARM_FAULT) {
+    put(14, 1, LCD_RED, "LOI cam bien SHTC3!");
+  } else if (link_warmup_s() > 0) {
+    put(14, 1, LCD_YELLOW, "MQ dang lam nong: %u s", link_warmup_s());
   } else if (store_pin_is_default()) {
     put(14, 1, LCD_YELLOW, "Chua doi ma: bam > de doi");
   }
@@ -332,7 +343,7 @@ void ui_key(char k)
         go(SCR_PIN);
       }
     } else if (k == KEY16_BACK) {
-      buzzer_off();
+      alarm_mute();
     }
     break;
 

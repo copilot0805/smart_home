@@ -1,7 +1,8 @@
 # ESP8266: cầu nối giữa STM32 và server của app
 
-STM32 quyết định mọi thứ (khoá, đèn, mã cửa). ESP chỉ chuyển tin.
-Giai đoạn này ESP **đẩy số đo, trạng thái, sự kiện lên server** và **chỉ in** lệnh app gửi xuống, chưa thi hành.
+STM32 quyết định mọi thứ (khoá, đèn, mã cửa, cảnh báo cháy/gas). ESP8266 chuyển tin hai chiều:
+- Đẩy số đo (`ENV`), trạng thái (`STATE`), sự kiện (`EVT`) lên `POST /api/iot/telemetry`
+- Poll lệnh (`GET /api/iot/commands`), chuyển `CMD:<id>,...` xuống STM32, chờ `RES:<id>,OK|ERR|BUSY` và xác nhận `POST /api/iot/commands/ack`
 
 ## Nạp
 
@@ -23,7 +24,8 @@ Monitor chỉ hiện những gì ESP gửi ra.
 | `NET:1` / `NET:0` | LCD hiện `Wi-Fi: OK` / `Wi-Fi: --` (OK = tới được server) |
 | `# GET ... loi <mã>` | server không trả lời (mã âm) hoặc từ chối (mã 4xx, 5xx) |
 | `ACK:<n>` | sự kiện số n đã lên server |
-| `# LENH TU APP ...` | JSON lệnh app gửi xuống |
+| `# gui STM32: CMD:...` | lệnh app đã được chuyển xuống STM32 |
+| `# STM32 RES <id> -> <status>` | kết quả STM32 trả về (`OK` / `ERR` / `BUSY`), ESP sẽ gửi `/api/iot/commands/ack` |
 
 Server miễn phí trên Render ngủ khi không ai gọi, lần đầu có thể chờ gần một phút.
 
@@ -34,4 +36,4 @@ Xem `firmware/Core/Inc/link_esp.h`.
 ## Giới hạn
 
 - Không kiểm tra chứng chỉ của server (`setInsecure`), chỉ chấp nhận cho demo.
-- Chưa thi hành và chưa xác nhận (ack) lệnh từ app: cần biết định dạng JSON của lệnh trước.
+- Mặc định trỏ tài khoản sạch `user1` (`DEVICE_TOKEN = "sh_user1_hw_token"` trong `include/secrets.h`).

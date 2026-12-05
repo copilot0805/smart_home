@@ -3,6 +3,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "link_esp.h"
+#include "app_alarm.h"
 #include "app_door.h"
 #include "drv_buzzer.h"
 #include "drv_mq.h"
@@ -28,6 +29,7 @@ extern UART_HandleTypeDef huart2;
 #define NET_STALE_MS  15000u
 #define LINE_MAX      80
 #define EVT_SLOTS     8
+#define RES_SLOTS     8
 #define DONE_SLOTS    4
 #define ID_MAX        24
 
@@ -55,7 +57,8 @@ void HAL_UART_RxCpltCallback(UART_HandleTypeDef *huart)
 static char       line[LINE_MAX + 1];
 static uint8_t    line_len, line_bad;
 static char       tx[LINE_MAX + 1];
-static char       res_line[ID_MAX + 12];     /* RES dang cho gui */
+static char       resq[RES_SLOTS][ID_MAX + 12]; /* hang doi RES cho gui */
+static uint8_t    res_head, res_tail, res_count;
 
 static evt_item_t evq[EVT_SLOTS];
 static uint8_t    ev_count;
@@ -87,12 +90,33 @@ void link_init(void)
   HAL_GPIO_WritePin(ESP_PWR_GPIO_Port, ESP_PWR_Pin, GPIO_PIN_SET);   /* cap nguon ESP */
   rx_head = rx_tail = 0;
   line_len = line_bad = 0;
-  res_line[0] = 0;
+  res_head = res_tail = res_count = 0;
   ev_count = 0;
   ev_sent = 0;
   net = 0;
   t_boot = HAL_GetTick();
   HAL_UART_Receive_IT(&huart2, &rx_byte, 1);
+}
+
+uint16_t link_gas_level(void)
+{
+  return link_level(mq_gas(), GAS_BASE, GAS_WARN, GAS_ALARM);
+}
+
+uint16_t link_smoke_level(void)
+{
+  return link_level(mq_smoke(), SMOKE_BASE, SMOKE_WARN, SMOKE_ALARM);
+}
+
+uint16_t link_warmup_s(void)
+{
+  uint32_t up = (HAL_GetTick() - t_boot) / 1000u;
+  return up < WARMUP_S ? (uint16_t)(WARMUP_S - up) : 0u;
+}
+
+uint8_t link_sht_ok(void)
+{
+  return sht_seen && (HAL_GetTick() - t_sht < SHT_STALE_MS);
 }
 
 void link_event(evt_t type, src_t src)
@@ -149,7 +173,7 @@ static uint8_t run_command(char *name, char *rest)
     return DOOR_OK;
   }
   if (!strcmp(name, "MUTE")) {
-    buzzer_off();
+    alarm_mute();
     return DOOR_OK;
   }
   if (!strcmp(name, "UNLOCK")) {
@@ -180,7 +204,13 @@ static void on_command(char *args)
     done[i].res = run_command(name, args);
     strcpy(done[i].id, id);
   }
-  snprintf(res_line, sizeof res_line, "RES:%s,%s\n", done[i].id, res_name(done[i].res));
+  if (res_count == RES_SLOTS) {                /* day: bo RES cu nhat */
+    res_tail = (uint8_t)((res_tail + 1) % RES_SLOTS);
+    res_count--;
+  }
+  snprintf(resq[res_head], sizeof resq[0], "RES:%s,%s\n", done[i].id, res_name(done[i].res));
+  res_head = (uint8_t)((res_head + 1) % RES_SLOTS);
+  res_count++;
 }
 
 static void on_line(char *s)
@@ -223,18 +253,14 @@ static void read_lines(void)
 /* ---- cac ban tin dinh ky ---- */
 static void build_env(void)
 {
-  uint32_t now = HAL_GetTick();
-  uint32_t up = (now - t_boot) / 1000u;
-  unsigned warm = up < WARMUP_S ? (unsigned)(WARMUP_S - up) : 0;
+  unsigned warm = link_warmup_s();
   char th[16] = ",";
   char mq[12] = ",";
 
-  if (sht_seen && now - t_sht < SHT_STALE_MS)
+  if (link_sht_ok())
     snprintf(th, sizeof th, "%d,%d", shtc3.temp_x10, shtc3.humi_x10);
   if (!warm)
-    snprintf(mq, sizeof mq, "%u,%u",
-             link_level(mq_gas(), GAS_BASE, GAS_WARN, GAS_ALARM),
-             link_level(mq_smoke(), SMOKE_BASE, SMOKE_WARN, SMOKE_ALARM));
+    snprintf(mq, sizeof mq, "%u,%u", link_gas_level(), link_smoke_level());
   snprintf(tx, sizeof tx, "ENV:%s,%s,%u\n", th, mq, warm);
 }
 
@@ -265,11 +291,14 @@ void link_task(void)
 
   if (!tx_ready()) return;
 
-  uint8_t state = (uint8_t)(relay_light_get(1) | (relay_light_get(2) << 1) | (relay_lock_is_on() << 2));
+  uint8_t alarm = (uint8_t)alarm_state();
+  uint8_t state = (uint8_t)(relay_light_get(1) | (relay_light_get(2) << 1) |
+                            (relay_lock_is_on() << 2) | (alarm << 3));
 
-  if (res_line[0]) {
-    strcpy(tx, res_line);
-    res_line[0] = 0;
+  if (res_count) {
+    strcpy(tx, resq[res_tail]);
+    res_tail = (uint8_t)((res_tail + 1) % RES_SLOTS);
+    res_count--;
     tx_send();
   } else if (ev_count && (!ev_sent || now - t_ev >= EVT_RETRY_MS)) {
     const evt_item_t *e = &evq[0];
@@ -281,7 +310,8 @@ void link_task(void)
     t_ev = now;
     tx_send();
   } else if (state != last_state || now - t_state >= STATE_MS) {
-    snprintf(tx, sizeof tx, "STATE:%u,%u,%u,0\n", state & 1u, (state >> 1) & 1u, (state >> 2) & 1u);
+    snprintf(tx, sizeof tx, "STATE:%u,%u,%u,%u\n",
+             state & 1u, (state >> 1) & 1u, (state >> 2) & 1u, alarm);
     last_state = state;
     t_state = now;
     tx_send();

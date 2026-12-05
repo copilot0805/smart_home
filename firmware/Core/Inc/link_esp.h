@@ -22,5 +22,9 @@ void    link_event(evt_t type, src_t src);     /* xep hang mot su kien */
 uint8_t link_wifi_ok(void);                    /* 1 = ESP dang noi duoc server */
 
 uint16_t link_level(uint16_t adc, uint16_t base, uint16_t warn, uint16_t alarm);
+uint16_t link_gas_level(void);
+uint16_t link_smoke_level(void);
+uint16_t link_warmup_s(void);
+uint8_t  link_sht_ok(void);
 
 #endif

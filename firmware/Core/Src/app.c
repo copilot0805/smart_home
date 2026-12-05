@@ -1,6 +1,7 @@
 /* Chuong trinh chinh: vong lap khong chan, moi module tu giu nhip */
 #include "app.h"
 #include "main.h"
+#include "app_alarm.h"
 #include "app_door.h"
 #include "app_ui.h"
 #include "drv_relay.h"
@@ -36,6 +37,7 @@ void app_init(void)
   rtc_init();
   if (!store_init()) ui_toast("Loi EEPROM!", UI_BAD);
   rc522_init();
+  alarm_init();
   ui_init();
   link_init();
   buzzer_beep(2000, 80, 0, 1);
@@ -51,6 +53,7 @@ void app_run(void)
   buzzer_task();
   mq_task();
   shtc3_task();
+  alarm_task();
   link_task();
 
   char k = keypad_task();              /* ban phim 3x4 ngoai cua */
