@@ -14,6 +14,8 @@ typedef enum {
 void          alarm_init(void);
 void          alarm_task(void);
 void          alarm_mute(void);
+void          alarm_suppress_30m(void);
+uint16_t      alarm_suppress_s(void);
 alarm_state_t alarm_state(void);
 uint8_t       alarm_is_muted(void);
 

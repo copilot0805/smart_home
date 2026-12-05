@@ -11,7 +11,8 @@
                RES:<id>,OK|ERR|BUSY                                        (tra loi moi CMD)
    ESP gui:    ACK:<so thu tu>   NET:<0|1>
                CMD:<id>,LIGHT,<1|2>,<0|1>   CMD:<id>,MUTE
-               CMD:<id>,UNLOCK,<ma>         CMD:<id>,SETPIN,<cu>,<moi>
+               CMD:<id>,SAFE                CMD:<id>,UNLOCK,<ma>
+               CMD:<id>,SETPIN,<cu>,<moi>
    Dong khac (vi du dong go loi bat dau bang #) bi bo qua.
    gas, khoi la muc 0..500 cho app (khong phai ppm): 20 = sach, 120 = canh bao, 200 = bao dong.
    De trong = chua co so do (cam bien loi, hoac MQ dang khoi dong). */

@@ -57,6 +57,7 @@ void buzzer_beep(uint16_t freq_hz, uint16_t on_ms, uint16_t off_ms, uint8_t coun
 void buzzer_off(void)
 {
   remain = 0;
+  sounding = 0;
   tone(0);
 }
 

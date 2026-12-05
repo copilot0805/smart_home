@@ -176,6 +176,10 @@ static uint8_t run_command(char *name, char *rest)
     alarm_mute();
     return DOOR_OK;
   }
+  if (!strcmp(name, "SAFE")) {
+    alarm_suppress_30m();
+    return DOOR_OK;
+  }
   if (!strcmp(name, "UNLOCK")) {
     char *pin = next_field(&rest);
     return pin ? (uint8_t)door_app_unlock(pin) : DOOR_ERR;
@@ -259,8 +263,7 @@ static void build_env(void)
 
   if (link_sht_ok())
     snprintf(th, sizeof th, "%d,%d", shtc3.temp_x10, shtc3.humi_x10);
-  if (!warm)
-    snprintf(mq, sizeof mq, "%u,%u", link_gas_level(), link_smoke_level());
+  snprintf(mq, sizeof mq, "%u,%u", link_gas_level(), link_smoke_level());
   snprintf(tx, sizeof tx, "ENV:%s,%s,%u\n", th, mq, warm);
 }
 

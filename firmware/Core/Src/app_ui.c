@@ -46,7 +46,7 @@ static uint32_t t_toast;
 static rtc_time_t clk;
 static uint8_t    clk_ok, rc_ok = 1;
 static uint32_t   t_clk, sht_seen, t_sht;
-static uint16_t   gas, smoke;                   /* so hien thi, lam moi 2 lan/giay */
+static uint16_t   gas, smoke, gas_lvl, smoke_lvl; /* so hien thi, lam moi 2 lan/giay */
 
 /* ---- dung noi dung ---- */
 
@@ -94,8 +94,8 @@ static void build_main(void)
     put(2, 2, LCD_WHITE, "Nhiet    --");
     put(4, 2, LCD_WHITE, "Do am    --");
   }
-  put(6, 2, LCD_CYAN, "Gas   %5u", gas);
-  put(8, 2, LCD_CYAN, "Khoi  %5u", smoke);
+  put(6, 2, LCD_CYAN, "Gas  %u (%u)", gas_lvl, gas);
+  put(8, 2, LCD_CYAN, "Khoi %u (%u)", smoke_lvl, smoke);
 
   put(11, 1, LCD_WHITE, "Den 1: %s       Den 2: %s",
       relay_light_get(1) ? "BAT" : "TAT", relay_light_get(2) ? "BAT" : "TAT");
@@ -119,6 +119,8 @@ static void build_main(void)
     put(14, 1, LCD_RED, "LOI dau doc the RC522!");
   } else if (alarm_state() == ALARM_FAULT) {
     put(14, 1, LCD_RED, "LOI cam bien SHTC3!");
+  } else if (alarm_suppress_s() > 0) {
+    put(14, 1, LCD_GREEN, "Tam tat thong bao: %u phut", (unsigned)((alarm_suppress_s() + 59u) / 60u));
   } else if (link_warmup_s() > 0) {
     put(14, 1, LCD_YELLOW, "MQ dang lam nong: %u s", link_warmup_s());
   } else if (store_pin_is_default()) {
@@ -454,6 +456,8 @@ void ui_task(void)
       rc_ok = v != 0x00 && v != 0xFF;
       gas = mq_gas();
       smoke = mq_smoke();
+      gas_lvl = link_gas_level();
+      smoke_lvl = link_smoke_level();
     }
     build();
   }
