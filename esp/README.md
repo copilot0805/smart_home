@@ -32,9 +32,15 @@ Server miễn phí trên Render ngủ khi không ai gọi, lần đầu có th�
 ## Đồng bộ mã cửa với app
 
 - **Đổi trên kit** (menu → Đổi mã): ESP đăng nhập bằng `APP_USER`/`APP_PASS` trong `secrets.h` rồi gọi `POST /api/lock/change-pin`. Chưa điền 2 dòng này thì LCD báo `ESP chua co tai khoan app`.
-- Lần đầu hai bên đang khác mã (app mặc định khác kit): đổi trên app sang mã mong muốn trước, rồi đổi trên kit sang đúng mã đó.
+- Hai bên đang khác mã: đổi mã trên kit một lần là app nhận theo. Còn khi đổi trên app, ô "mã hiện tại" phải nhập mã đang dùng trên kit.
+- Server phải chạy bản app từ commit `9a1bdcd` trở đi (trong `/docs` có `/api/alerts/unmute`). Bản cũ hơn sẽ hoàn tác mã vừa đổi trên kit.
 - **Đổi trên app**: kit chỉ đổi theo khi server đẩy xuống hàng lệnh `uartLine` = `CMD:<id>,SETPIN,<cũ>,<mới>` (`<id>` tối đa 40 ký tự).
 - Lệnh nằm sẵn trên server lúc ESP vừa kết nối (lại) bị bỏ và trả `TIMEOUT`.
+- Server chỉ chờ kit trả lời 6 giây. Nếu mạng chậm quá, app báo lỗi dù kit đã đổi mã; ESP tự gửi mã mới lên lại (cần `APP_USER`/`APP_PASS`).
+
+## Mức gas/khói gửi lên app
+
+Server báo động ngay khi thấy mức ≥ 200, còn STM32 đợi giữ đủ 5 giây (gas) hoặc 10 giây (khói). Trong lúc đợi ESP gửi tối đa 199, nên app chỉ hiện cảnh báo và không bị kẹt ở báo động giả.
 
 ## Giao thức với STM32
 

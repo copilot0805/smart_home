@@ -116,6 +116,7 @@ static bool isPin(const char *s) {
 }
 
 static void finishPin(unsigned seq, const char *newPin, const char *status) {
+  if (!seq) return;                       // ma doi tu app (healPin): STM32 khong cho tra loi
   pin.hasLast = true;
   pin.lastSeq = seq;
   strcpy(pin.lastNew, newPin);
@@ -227,6 +228,7 @@ static int request(const char *method, const char *path, const char *body, Strin
   for (int attempt = 0; attempt < 2; attempt++) {  // ket noi cu co the da bi server dong
     if (!http.begin(tls, String(API_BASE) + path)) return -1;
     http.setTimeout(8000);
+    http.setUserAgent("ESP8266HTTPClient");        // server nhan ra kit qua ten nay khi doi ma
     if (bearer) http.addHeader("Authorization", String("Bearer ") + bearer);
     else http.addHeader("x-device-token", DEVICE_TOKEN);
     if (body) http.addHeader("Content-Type", "application/json");
@@ -262,8 +264,14 @@ static void postTelemetry() {
                   String(env.t10 / 10.0f, 1).c_str(), String(env.h10 / 10.0f, 1).c_str());
   else if (env.noTH >= 3)
     n += snprintf(j + n, sizeof j - n, ",\"sensorFault\":true,\"sensorFaultDetail\":\"SHTC3 khong doc duoc\"");
-  if (env.hasGas)
-    n += snprintf(j + n, sizeof j - n, ",\"gasLevel\":%d,\"smokeLevel\":%d", env.gas, env.smoke);
+  if (env.hasGas) {
+    // Server bao dong ngay khi thay muc >= 200, con STM32 doi giu 5-10 s roi moi bao dong.
+    // Chi gui >= 200 khi STM32 da bao dong, de app khong bao dong gia roi ket luon o do.
+    bool gasAlarm = st.alarm == 2 || st.alarm == 3;
+    int gas = (!gasAlarm && env.gas > 199) ? 199 : env.gas;
+    int smoke = (st.alarm != 3 && env.smoke > 199) ? 199 : env.smoke;
+    n += snprintf(j + n, sizeof j - n, ",\"gasLevel\":%d,\"smokeLevel\":%d", gas, smoke);
+  }
   n += snprintf(j + n, sizeof j - n, ",\"warmupRemainingSec\":%d", env.warm);
   if (st.known)
     n += snprintf(j + n, sizeof j - n, ",\"light1\":%s,\"light2\":%s,\"doorLocked\":%s",
@@ -454,6 +462,38 @@ static void pollCommands() {
   if (!sawNew) flushing = false;
 }
 
+// Server chi cho ACK 6 s. Toi tre thi app bao "that bai" va giu ma cu, trong khi STM32 da doi:
+// luc do bao lai ma moi len tai khoan app (nhu doi ma tren kit).
+static void healPin(const PendingCmd &c) {
+  const char *p = strstr(c.uart, ",SETPIN,");
+  if (!p || strcmp(c.status, "OK") || pin.pending) return;
+  char buf[20];
+  strncpy(buf, p + 8, sizeof buf - 1);
+  buf[sizeof buf - 1] = 0;
+  char *n = strchr(buf, ',');
+  if (!n) return;
+  *n++ = 0;
+  if (!isPin(buf) || !isPin(n)) return;
+  pin.pending = true;
+  pin.seq = 0;
+  pin.t0 = millis();
+  strcpy(pin.oldPin, buf);
+  strcpy(pin.newPin, n);
+  Serial.println("# server da het cho truoc khi nhan ACK: bao lai ma moi len app");
+}
+
+// cho STM32 tra RES de ACK ngay, khong de ban tin so do chen vao giua
+static void waitStmResult(uint32_t ms) {
+  uint32_t t0 = millis();
+  while (millis() - t0 < ms) {
+    readStm();
+    int waiting = 0;
+    for (int i = 0; i < nCmd; i++) waiting += !cmds[i].done;
+    if (!waiting) break;
+    delay(2);
+  }
+}
+
 static void checkPendingCommands() {
   uint32_t now = millis();
   bool anyDone = false;
@@ -499,8 +539,13 @@ static void checkPendingCommands() {
 
   String payload = "{\"commandIds\":" + idsJson + ",\"results\":" + resJson + "}";
   tAckTry = now;
-  int code = request("POST", "/api/iot/commands/ack", payload.c_str(), nullptr);
+  String resp;
+  int code = request("POST", "/api/iot/commands/ack", payload.c_str(), &resp);
   if ((code >= 200 && code < 300) || code == 400 || code == 422) {
+    int got = doneCount;                   // so lenh server con giu trong hang luc nhan ACK
+    if (code < 300) jsonExtractInt(resp, "acknowledged", got);
+    if (got < doneCount)
+      for (int k = 0; k < doneCount; k++) healPin(cmds[doneIdx[k]]);
     for (int k = doneCount - 1; k >= 0; k--) {
       rememberAcked(cmds[doneIdx[k]].id);
       removePendingCmd(doneIdx[k]);
@@ -582,6 +627,11 @@ void setup() {
   Serial.begin(115200);
   Serial.println();
   Serial.println("# ESP khoi dong (Stage 2)");
+#if defined(APP_USER) && defined(APP_PASS)
+  Serial.println("# dong bo ma kit -> app: BAT");
+#else
+  Serial.println("# CHUA co APP_USER / APP_PASS trong secrets.h: doi ma tren kit se KHONG len app");
+#endif
 
   tls.setInsecure();             // demo mon hoc: khong kiem tra chung chi cua server
   tls.setSession(&session);
@@ -606,7 +656,7 @@ void loop() {
     if (millis() - tPoll >= POLL_MS) {
       tPoll = millis();
       pollCommands();
-      readStm();
+      waitStmResult(500);
       checkPendingCommands();
     }
     if (env.fresh || st.changed) postTelemetry();
