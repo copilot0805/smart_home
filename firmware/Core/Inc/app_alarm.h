@@ -13,9 +13,9 @@ typedef enum {
 
 void          alarm_init(void);
 void          alarm_task(void);
-void          alarm_mute(void);
-void          alarm_suppress_30m(void);
-uint16_t      alarm_suppress_s(void);
+void          alarm_mute(void);            /* tat coi, KHONG xoa bao dong */
+void          alarm_unmute(void);          /* bat lai coi */
+uint8_t       alarm_toggle_mute(void);     /* phim B: 0 = khong co gi, 1 = vua tat, 2 = vua bat lai */
 alarm_state_t alarm_state(void);
 uint8_t       alarm_is_muted(void);
 

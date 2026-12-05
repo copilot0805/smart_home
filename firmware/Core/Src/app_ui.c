@@ -36,6 +36,7 @@ static row_t    want[ROWS], shown[ROWS];
 static screen_t scr;
 static uint8_t  cursor;                         /* muc menu dang chon */
 static char     entry[PIN_MAX + 1], first[PIN_MAX + 1];
+static char     cur_code[PIN_MAX + 1];          /* ma hien tai, chi giu khi dang o trong menu */
 static uint8_t  entry_len;
 static uint32_t t_key, t_wait;
 
@@ -94,8 +95,13 @@ static void build_main(void)
     put(2, 2, LCD_WHITE, "Nhiet    --");
     put(4, 2, LCD_WHITE, "Do am    --");
   }
-  put(6, 2, LCD_CYAN, "Gas  %u (%u)", gas_lvl, gas);
-  put(8, 2, LCD_CYAN, "Khoi %u (%u)", smoke_lvl, smoke);
+  if (link_warmup_s()) {                        /* cung quy uoc voi so gui len app */
+    put(6, 2, LCD_CYAN, "Gas         --");
+    put(8, 2, LCD_CYAN, "Khoi        --");
+  } else {
+    put(6, 2, LCD_CYAN, "Gas    %3u/500", gas_lvl);
+    put(8, 2, LCD_CYAN, "Khoi   %3u/500", smoke_lvl);
+  }
 
   put(11, 1, LCD_WHITE, "Den 1: %s       Den 2: %s",
       relay_light_get(1) ? "BAT" : "TAT", relay_light_get(2) ? "BAT" : "TAT");
@@ -108,9 +114,9 @@ static void build_main(void)
     put(13, 1, LCD_CYAN, "(# xac nhan, * xoa)");
     put(14, 1, LCD_CYAN, "Nhap ma cua: %s", stars((uint8_t)typed));
   } else if (alarm_state() == ALARM_FIRE) {
-    put(14, 1, LCD_RED, alarm_is_muted() ? "BAO CHAY! (da tat coi)" : "BAO CHAY! Bam B tat coi");
+    put(14, 1, LCD_RED, alarm_is_muted() ? "BAO CHAY! Bam B bat coi" : "BAO CHAY! Bam B tat coi");
   } else if (alarm_state() == ALARM_GAS) {
-    put(14, 1, LCD_RED, alarm_is_muted() ? "RO RI GAS! (da tat coi)" : "RO RI GAS! Bam B tat coi");
+    put(14, 1, LCD_RED, alarm_is_muted() ? "RO RI GAS! Bam B bat coi" : "RO RI GAS! Bam B tat coi");
   } else if (alarm_state() == ALARM_WARN) {
     put(14, 1, LCD_YELLOW, "CANH BAO: Nhiet/Gas/Khoi cao");
   } else if (!store_ok()) {
@@ -119,8 +125,8 @@ static void build_main(void)
     put(14, 1, LCD_RED, "LOI dau doc the RC522!");
   } else if (alarm_state() == ALARM_FAULT) {
     put(14, 1, LCD_RED, "LOI cam bien SHTC3!");
-  } else if (alarm_suppress_s() > 0) {
-    put(14, 1, LCD_GREEN, "Tam tat thong bao: %u phut", (unsigned)((alarm_suppress_s() + 59u) / 60u));
+  } else if (link_pin_unsynced()) {
+    put(14, 1, LCD_YELLOW, "Ma kit KHAC ma tren app!");
   } else if (link_warmup_s() > 0) {
     put(14, 1, LCD_YELLOW, "MQ dang lam nong: %u s", link_warmup_s());
   } else if (store_pin_is_default()) {
@@ -128,7 +134,7 @@ static void build_main(void)
   }
 
   put(18, 1, LCD_CYAN, "^ den 1   v den 2   > menu");
-  put(19, 1, LCD_CYAN, "< mo cua         B tat coi");
+  put(19, 1, LCD_CYAN, "< mo cua     B tat/bat coi");
 }
 
 static void build_menu(void)
@@ -141,6 +147,7 @@ static void build_menu(void)
         i == cursor ? '>' : ' ', i + 1, item[i]);
   }
   put(12, 1, LCD_WHITE, "The da luu: %u/%u", store_card_count(), CARD_SLOTS);
+  put(14, 1, LCD_CYAN, "ADC: gas %u  khoi %u", gas, smoke);   /* so tho de can nguong */
   put(18, 1, LCD_CYAN, "^ v: chon      E: dong y");
   put(19, 1, LCD_CYAN, "B: thoat       < mo cua");
 }
@@ -227,6 +234,7 @@ static void go(screen_t s)
   scr = s;
   entry_len = 0;
   memset(entry, 0, sizeof entry);
+  if (s == SCR_MAIN) memset(cur_code, 0, sizeof cur_code);
   t_key = HAL_GetTick();
   if (s == SCR_ADD || s == SCR_DEL) t_wait = t_key;
 }
@@ -250,9 +258,11 @@ static void confirm_pin(void)
       fail("Sai ma");
       go(SCR_MAIN);
     } else if (store_pin_is_default()) {
+      memcpy(cur_code, entry, sizeof cur_code);
       buzzer_ok();
       go(SCR_NEW1);                          /* bat buoc doi ma mac dinh */
     } else {
+      memcpy(cur_code, entry, sizeof cur_code);
       buzzer_key();
       go(SCR_MENU);
     }
@@ -280,6 +290,8 @@ static void confirm_pin(void)
     go(SCR_NEW1);
   } else if (store_pin_set(entry) == STORE_OK) {
     done("Da doi ma");
+    link_pin_changed(cur_code, entry);       /* bao ma moi len app */
+    memcpy(cur_code, entry, sizeof cur_code);
     go(SCR_MENU);
   } else {
     fail("Loi ghi EEPROM");
@@ -345,7 +357,8 @@ void ui_key(char k)
         go(SCR_PIN);
       }
     } else if (k == KEY16_BACK) {
-      alarm_mute();
+      uint8_t r = alarm_toggle_mute();
+      if (r) ui_toast(r == 1 ? "Da tat coi (B: bat lai)" : "Da bat lai coi", r == 1 ? UI_WARN : UI_GOOD);
     }
     break;
 
@@ -431,7 +444,13 @@ void ui_init(void)
 void ui_task(void)
 {
   static uint32_t t_build;
+  static alarm_state_t seen = ALARM_SAFE;
   uint32_t now = HAL_GetTick();
+
+  if (alarm_state() != seen) {                   /* UI-06: bao dong chiem man hinh */
+    seen = alarm_state();
+    if ((seen == ALARM_GAS || seen == ALARM_FIRE) && scr != SCR_MAIN) go(SCR_MAIN);
+  }
 
   if (scr == SCR_ADD || scr == SCR_DEL) {
     if (now - t_wait >= CARD_WAIT_MS) {

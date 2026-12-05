@@ -1,11 +1,12 @@
 // Cau noi STM32 <-> server SmartHome (Giai doan 2: telemetry + su kien + thi hanh & ACK lenh).
 //
-// Nhan tu STM32 (Serial 115200):  ENV:  STATE:  EVT:  RES:
-// Gui xuong STM32:                ACK:<so>   NET:<0|1>   CMD:<id>,...
+// Nhan tu STM32 (Serial 115200):  ENV:  STATE:  EVT:  RES:  PIN:
+// Gui xuong STM32:                ACK:<so>   NET:<0|1>   CMD:<id>,...   PINRES:<so>,OK|ERR|OFF
 //                                 (dong bat dau bang # la log, STM32 bo qua)
 // Giao tiep server:               POST /api/iot/telemetry
 //                                 GET  /api/iot/commands
 //                                 POST /api/iot/commands/ack
+//                                 POST /api/auth/login, /api/lock/change-pin  (ma doi tren kit)
 
 #include <Arduino.h>
 #include <ESP8266WiFi.h>
@@ -20,6 +21,9 @@ static const uint32_t RETRY_MS       = 3000;    // gui lai su kien
 static const uint32_t CMD_RETRY_MS   = 1200;    // gui lai CMD xuong STM32 neu chua thay RES
 static const uint32_t CMD_TIMEOUT_MS = 2800;    // qua han cho RES tu STM32
 static const uint32_t ACK_RETRY_MS   = 1500;    // thu lai ACK neu server loi mang
+static const uint32_t STALE_MS       = 10000;   // mat lien lac lau hon the nay: lenh dang cho la lenh cu
+static const uint32_t PIN_GIVEUP_MS  = 60000;   // thoi doi ma tren app (STM32 cho toi da 90 s)
+#define ID_SIZE 44                              // id lenh dai toi da 40 ky tu (UUID la 36)
 
 static BearSSL::WiFiClientSecure tls;
 static BearSSL::Session session;
@@ -43,8 +47,8 @@ static int nEvt = 0;
 static uint32_t tEvtTry = 0;
 
 struct PendingCmd {
-  char     id[28];
-  char     uart[84];
+  char     id[ID_SIZE];
+  char     uart[96];
   char     status[12];
   uint32_t sentAt;
   bool     resent;
@@ -54,8 +58,22 @@ static PendingCmd cmds[8];
 static int nCmd = 0;
 static uint32_t tAckTry = 0;
 
-static char recentAck[8][28];
+static char recentAck[8][ID_SIZE];
 static int  recentAckIdx = 0;
+
+// DOOR-11: bo cac lenh nam san tren server luc vua ket noi (lai)
+static uint32_t tPollOk = 0;
+static bool polled = false;
+static bool flushing = false;
+
+// ma vua doi tren kit, can bao len tai khoan app
+static struct {
+  bool     pending, hasLast;
+  unsigned seq, lastSeq;
+  uint32_t t0;
+  char     oldPin[8], newPin[8], lastNew[8];
+  char     lastStatus[4];
+} pin;
 
 static uint32_t tOk = 0;          // lan cuoi server tra loi 2xx
 static bool everOk = false;
@@ -90,6 +108,41 @@ static void removePendingCmd(int idx) {
     memmove(&cmds[idx], &cmds[idx + 1], sizeof(PendingCmd) * (nCmd - 1 - idx));
   }
   nCmd--;
+}
+
+static bool isPin(const char *s) {
+  size_t n = strlen(s);
+  return n >= 4 && n <= 6 && strspn(s, "0123456789") == n;
+}
+
+static void finishPin(unsigned seq, const char *newPin, const char *status) {
+  pin.hasLast = true;
+  pin.lastSeq = seq;
+  strcpy(pin.lastNew, newPin);
+  strcpy(pin.lastStatus, status);
+  Serial.printf("PINRES:%u,%s\n", seq, status);
+}
+
+// PIN:<so>,<ma cu>,<ma moi>   (STM32 gui lai toi khi co PINRES)
+static void onPinLine(char *p) {
+  unsigned seq = strtoul(p, &p, 10);
+  if (*p != ',') return;
+  char *o = p + 1;
+  char *n = strchr(o, ',');
+  if (!n) return;
+  *n++ = 0;
+  if (!isPin(o) || !isPin(n)) return;
+
+  if (pin.hasLast && seq == pin.lastSeq && !strcmp(n, pin.lastNew)) {
+    Serial.printf("PINRES:%u,%s\n", seq, pin.lastStatus);
+    return;
+  }
+  if (pin.pending && seq == pin.seq && !strcmp(n, pin.newPin)) return;
+  pin.pending = true;
+  pin.seq = seq;
+  pin.t0 = millis();
+  strcpy(pin.oldPin, o);
+  strcpy(pin.newPin, n);
 }
 
 // ---- doc dong tu STM32 ----
@@ -127,6 +180,8 @@ static void onLine(char *s) {
     evts[nEvt].seq = seq;
     strcpy(evts[nEvt].line, s);
     nEvt++;
+  } else if (!strncmp(s, "PIN:", 4)) {
+    onPinLine(s + 4);
   } else if (!strncmp(s, "RES:", 4)) {
     char *comma = strchr(s + 4, ',');
     if (!comma) return;
@@ -166,12 +221,14 @@ static void readStm() {
 }
 
 // ---- HTTPS, giu ket noi de khoi bat tay TLS moi lan ----
-static int request(const char *method, const char *path, const char *body, String *resp) {
+static int request(const char *method, const char *path, const char *body, String *resp,
+                   const char *bearer = nullptr) {
   int code = -1;
   for (int attempt = 0; attempt < 2; attempt++) {  // ket noi cu co the da bi server dong
     if (!http.begin(tls, String(API_BASE) + path)) return -1;
     http.setTimeout(8000);
-    http.addHeader("x-device-token", DEVICE_TOKEN);
+    if (bearer) http.addHeader("Authorization", String("Bearer ") + bearer);
+    else http.addHeader("x-device-token", DEVICE_TOKEN);
     if (body) http.addHeader("Content-Type", "application/json");
     code = body ? http.sendRequest(method, (const uint8_t *)body, strlen(body))
                 : http.sendRequest(method);
@@ -285,11 +342,13 @@ static bool jsonExtractBool(const String &obj, const char *key, bool &out) {
   return false;
 }
 
-static void enqueueAndSendCmd(const char *id, const char *uartLine) {
-  if (!id[0] || !uartLine[0]) return;
-  if (strlen(id) >= sizeof(cmds[0].id) || strlen(uartLine) >= sizeof(cmds[0].uart)) return;
-  if (findPendingCmd(id) >= 0 || wasRecentlyAcked(id)) return;
-  if (nCmd >= 8) return;
+// stale = lenh nam san tu truoc khi ket noi: khong gui xuong STM32, chi bao server la qua han.
+// Tra ve true neu day la lenh chua tung thay.
+static bool enqueueAndSendCmd(const char *id, const char *uartLine, bool stale) {
+  if (!id[0] || !uartLine[0]) return false;
+  if (strlen(id) >= sizeof(cmds[0].id) || strlen(uartLine) >= sizeof(cmds[0].uart)) return false;
+  if (findPendingCmd(id) >= 0 || wasRecentlyAcked(id)) return false;
+  if (nCmd >= 8) return true;
 
   PendingCmd &c = cmds[nCmd++];
   memset(&c, 0, sizeof(c));
@@ -299,14 +358,40 @@ static void enqueueAndSendCmd(const char *id, const char *uartLine) {
   c.resent = false;
   c.done = false;
 
-  Serial.printf("%s\n", c.uart);
-  Serial.printf("# gui STM32: %s\n", c.uart);
+  if (stale) {
+    c.done = true;
+    strcpy(c.status, "TIMEOUT");
+    Serial.printf("# bo lenh cu %s (nam cho tu truoc khi ket noi)\n", c.id);
+  } else {
+    Serial.printf("%s\n", c.uart);
+    Serial.printf("# gui STM32: %s\n", c.uart);
+  }
+  return true;
+}
+
+// lenh server gui khong kem uartLine va khong phai bat/tat den: in mot lan de con biet
+static void logUnknownCmd(const char *id, const char *type) {
+  static char seen[4][ID_SIZE];
+  static int next = 0;
+  for (int i = 0; i < 4; i++)
+    if (!strcmp(seen[i], id)) return;
+  strncpy(seen[next], id, ID_SIZE - 1);
+  next = (next + 1) % 4;
+  Serial.printf("# khong hieu lenh %s (type=%s, khong co uartLine)\n", id, type);
 }
 
 static void pollCommands() {
   String body;
   if (request("GET", "/api/iot/commands", nullptr, &body) != 200) return;
-  if (body.indexOf("\"commands\":[]") >= 0) return;
+
+  if (!polled || millis() - tPollOk > STALE_MS) flushing = true;
+  polled = true;
+  tPollOk = millis();
+  if (body.indexOf("\"commands\":[]") >= 0) {
+    flushing = false;
+    return;
+  }
+  bool sawNew = false;
 
   int arrStart = body.indexOf("\"commands\":");
   if (arrStart < 0) return;
@@ -334,8 +419,8 @@ static void pollCommands() {
             depth--;
             if (depth == 0) {
               String obj = body.substring(objStart, i + 1);
-              char id[28] = {0};
-              char uart[84] = {0};
+              char id[ID_SIZE] = {0};
+              char uart[96] = {0};
               if (jsonExtractString(obj, "id", id, sizeof(id))) {
                 if (!jsonExtractString(obj, "uartLine", uart, sizeof(uart))) {
                   char ctype[16] = {0};
@@ -349,7 +434,13 @@ static void pollCommands() {
                     snprintf(uart, sizeof(uart), "CMD:%s,LIGHT,%d,%d", id, chNum, isOn ? 1 : 0);
                   }
                 }
-                if (uart[0]) enqueueAndSendCmd(id, uart);
+                if (uart[0]) {
+                  if (enqueueAndSendCmd(id, uart, flushing)) sawNew = true;
+                } else {
+                  char ctype[16] = {0};
+                  jsonExtractString(obj, "type", ctype, sizeof(ctype));
+                  logUnknownCmd(id, ctype);
+                }
               }
               break;
             }
@@ -360,6 +451,7 @@ static void pollCommands() {
     }
     i++;
   }
+  if (!sawNew) flushing = false;
 }
 
 static void checkPendingCommands() {
@@ -372,14 +464,14 @@ static void checkPendingCommands() {
       continue;
     }
     uint32_t elapsed = now - cmds[i].sentAt;
-    if (!cmds[i].resent && elapsed >= CMD_RETRY_MS) {
-      cmds[i].resent = true;
-      Serial.printf("%s\n", cmds[i].uart);
-    } else if (elapsed >= CMD_TIMEOUT_MS) {
+    if (elapsed >= CMD_TIMEOUT_MS) {        // xet truoc: lenh qua han thi khong gui lai
       cmds[i].done = true;
       strcpy(cmds[i].status, "TIMEOUT");
       anyDone = true;
       Serial.printf("# CMD timeout: %s\n", cmds[i].id);
+    } else if (!cmds[i].resent && elapsed >= CMD_RETRY_MS) {
+      cmds[i].resent = true;
+      Serial.printf("%s\n", cmds[i].uart);
     }
   }
 
@@ -417,6 +509,74 @@ static void checkPendingCommands() {
   }
 }
 
+// ---- ma doi tren kit -> tai khoan app ----
+#if defined(APP_USER) && defined(APP_PASS)
+static String jsonEscape(const char *s) {
+  String out;
+  for (; *s; s++) {
+    if (*s == '"' || *s == '\\') out += '\\';
+    out += *s;
+  }
+  return out;
+}
+
+static bool pushPinToApp(const char *oldPin, const char *newPin) {
+  static char token[600];
+  String body = String("{\"email\":\"") + jsonEscape(APP_USER) +
+                "\",\"password\":\"" + jsonEscape(APP_PASS) + "\"}";
+  String resp;
+  if (request("POST", "/api/auth/login", body.c_str(), &resp) != 200) {
+    Serial.println("# dang nhap app that bai: xem APP_USER / APP_PASS");
+    return false;
+  }
+  token[0] = 0;
+  if (!jsonExtractString(resp, "access_token", token, sizeof token) &&
+      !jsonExtractString(resp, "token", token, sizeof token) &&
+      !jsonExtractString(resp, "accessToken", token, sizeof token)) {
+    Serial.println("# dang nhap xong nhung khong thay token trong phan hoi");
+    return false;
+  }
+
+  // lan 1: ma hien tai cua app = ma cu cua kit. lan 2: app da co san ma moi
+  const char *current[2] = {oldPin, newPin};
+  for (int i = 0; i < 2; i++) {
+    char j[64];
+    snprintf(j, sizeof j, "{\"currentPin\":\"%s\",\"newPin\":\"%s\"}", current[i], newPin);
+    int code = request("POST", "/api/lock/change-pin", j, &resp, token);
+    bool ok = true;
+    if (code >= 200 && code < 300 && !(jsonExtractBool(resp, "success", ok) && !ok)) {
+      Serial.println("# app da nhan ma moi");
+      return true;
+    }
+    Serial.printf("# change-pin tra %d: %s\n", code, resp.substring(0, 120).c_str());
+    if (code < 200 || code >= 500) return false;   // loi mang / loi server
+  }
+  return false;
+}
+#endif
+
+static void syncPin() {
+  unsigned seq = pin.seq;                      // sao ra: STM32 co the gui ma khac trong luc cho server
+  char oldPin[8], newPin[8];
+  strcpy(oldPin, pin.oldPin);
+  strcpy(newPin, pin.newPin);
+
+  const char *status;
+  if (millis() - pin.t0 >= PIN_GIVEUP_MS) {
+    status = "ERR";
+  } else {
+#if defined(APP_USER) && defined(APP_PASS)
+    if (WiFi.status() != WL_CONNECTED) return; // doi co mang
+    status = pushPinToApp(oldPin, newPin) ? "OK" : "ERR";
+#else
+    Serial.println("# chua co APP_USER / APP_PASS trong secrets.h: khong doi duoc ma tren app");
+    status = "OFF";
+#endif
+  }
+  if (pin.seq == seq) pin.pending = false;
+  finishPin(seq, newPin, status);
+}
+
 void setup() {
   Serial.setRxBufferSize(1024);
   Serial.begin(115200);
@@ -438,6 +598,7 @@ void loop() {
   static bool wasOnline = false;
 
   readStm();
+  if (pin.pending) syncPin();
 
   if (WiFi.status() == WL_CONNECTED) {
     if (nEvt && (!tEvtTry || millis() - tEvtTry >= RETRY_MS)) postEvent();
@@ -449,9 +610,12 @@ void loop() {
       checkPendingCommands();
     }
     if (env.fresh || st.changed) postTelemetry();
-  } else if (millis() - tWifi >= 5000) {
-    tWifi = millis();
-    Serial.printf("# dang noi Wi-Fi \"%s\" (trang thai %d)\n", WIFI_SSID, (int)WiFi.status());
+  } else {
+    polled = false;                            // noi lai thi bo lenh dang cho
+    if (millis() - tWifi >= 5000) {
+      tWifi = millis();
+      Serial.printf("# dang noi Wi-Fi \"%s\" (trang thai %d)\n", WIFI_SSID, (int)WiFi.status());
+    }
   }
 
   bool now = online();

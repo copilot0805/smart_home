@@ -5,6 +5,7 @@
 #include "link_esp.h"
 #include "app_alarm.h"
 #include "app_door.h"
+#include "app_ui.h"
 #include "drv_buzzer.h"
 #include "drv_mq.h"
 #include "drv_relay.h"
@@ -12,12 +13,13 @@
 
 extern UART_HandleTypeDef huart2;
 
-/* Moc quy doi ADC. BASE do duoc tren kit ngay 03/12. WARN va ALARM la tam,
-   thay bang so do khi xi gas bat lua / dua nhang lai gan */
-#define GAS_BASE      622
+/* Moc quy doi ADC. BASE la mep tren cua dai nhieu khi sach, do tren kit ngay 03/12
+   (MQ-2 622 +-10, MQ-135 1600 +-100). WARN va ALARM la tam, thay bang so do khi
+   xi gas bat lua / dua nhang lai gan (xem so ADC o man hinh menu) */
+#define GAS_BASE      640
 #define GAS_WARN      1200
 #define GAS_ALARM     1800
-#define SMOKE_BASE    1600
+#define SMOKE_BASE    1700
 #define SMOKE_WARN    2200
 #define SMOKE_ALARM   2800
 
@@ -31,7 +33,9 @@ extern UART_HandleTypeDef huart2;
 #define EVT_SLOTS     8
 #define RES_SLOTS     8
 #define DONE_SLOTS    4
-#define ID_MAX        24
+#define ID_MAX        40           /* du cho id dang UUID (36 ky tu) */
+#define PIN_RETRY_MS  5000u
+#define PIN_GIVEUP_MS 90000u
 
 typedef struct { uint16_t seq; uint8_t type, src; } evt_item_t;
 typedef struct { char id[ID_MAX + 1]; uint8_t res; } done_t;
@@ -68,6 +72,15 @@ static uint8_t    ev_sent;
 
 static done_t     done[DONE_SLOTS];          /* lenh da lam, de khong lam lai khi ESP gui lap */
 static uint8_t    done_next;
+
+/* ma vua doi tren kit, cho ESP bao len server. Chi giu trong RAM va xoa ngay khi xong */
+static struct {
+  uint16_t seq;
+  uint8_t  pending, sent;
+  uint32_t t0, t_send;
+  char     old_code[PIN_MAX + 1], new_code[PIN_MAX + 1];
+} ps;
+static uint8_t    pin_unsynced;
 
 static uint8_t    net;
 static uint32_t   t_net;
@@ -137,6 +150,31 @@ uint8_t link_wifi_ok(void)
   return net && HAL_GetTick() - t_net < NET_STALE_MS;
 }
 
+void link_pin_changed(const char *old_code, const char *new_code)
+{
+  ps.seq++;
+  snprintf(ps.old_code, sizeof ps.old_code, "%s", old_code);
+  snprintf(ps.new_code, sizeof ps.new_code, "%s", new_code);
+  ps.pending = 1;
+  ps.sent = 0;
+  ps.t0 = HAL_GetTick();
+  pin_unsynced = 0;
+}
+
+uint8_t link_pin_unsynced(void)
+{
+  return pin_unsynced;
+}
+
+static void pin_finish(uint8_t ok, const char *msg)
+{
+  ps.pending = 0;
+  memset(ps.old_code, 0, sizeof ps.old_code);
+  memset(ps.new_code, 0, sizeof ps.new_code);
+  pin_unsynced = !ok;
+  ui_toast(msg, ok ? UI_GOOD : UI_WARN);
+}
+
 /* ---- gui: mot dong moi lan, khong cho ---- */
 static uint8_t tx_ready(void)
 {
@@ -172,12 +210,12 @@ static uint8_t run_command(char *name, char *rest)
     relay_light_set((uint8_t)(n[0] - '0'), (uint8_t)(v[0] - '0'));
     return DOOR_OK;
   }
-  if (!strcmp(name, "MUTE")) {
-    alarm_mute();
+  if (!strcmp(name, "MUTE") || !strcmp(name, "SAFE")) {
+    alarm_mute();                              /* SAFE tu app chi tat coi, van tiep tuc do */
     return DOOR_OK;
   }
-  if (!strcmp(name, "SAFE")) {
-    alarm_suppress_30m();
+  if (!strcmp(name, "UNMUTE")) {
+    alarm_unmute();
     return DOOR_OK;
   }
   if (!strcmp(name, "UNLOCK")) {
@@ -187,7 +225,9 @@ static uint8_t run_command(char *name, char *rest)
   if (!strcmp(name, "SETPIN")) {
     char *old = next_field(&rest);
     char *new_pin = next_field(&rest);
-    return (old && new_pin) ? (uint8_t)door_app_setpin(old, new_pin) : DOOR_ERR;
+    uint8_t r = (old && new_pin) ? (uint8_t)door_app_setpin(old, new_pin) : DOOR_ERR;
+    if (r == DOOR_OK) pin_unsynced = 0;
+    return r;
   }
   return DOOR_ERR;
 }
@@ -229,6 +269,13 @@ static void on_line(char *s)
   } else if (!strncmp(s, "NET:", 4)) {
     net = s[4] == '1';
     t_net = HAL_GetTick();
+  } else if (!strncmp(s, "PINRES:", 7)) {
+    char *end;
+    uint16_t seq = (uint16_t)strtoul(s + 7, &end, 10);
+    if (!ps.pending || seq != ps.seq || *end != ',') return;
+    if (!strcmp(end + 1, "OK")) pin_finish(1, "Da doi ma tren app");
+    else if (!strcmp(end + 1, "OFF")) pin_finish(0, "ESP chua co tai khoan app");
+    else pin_finish(0, "App chua nhan ma moi");
   } else if (!strncmp(s, "CMD:", 4)) {
     on_command(s + 4);
   }
@@ -259,11 +306,12 @@ static void build_env(void)
 {
   unsigned warm = link_warmup_s();
   char th[16] = ",";
-  char mq[12] = ",";
+  char mq[12] = ",";                           /* de trong khi MQ con dang lam nong */
 
   if (link_sht_ok())
     snprintf(th, sizeof th, "%d,%d", shtc3.temp_x10, shtc3.humi_x10);
-  snprintf(mq, sizeof mq, "%u,%u", link_gas_level(), link_smoke_level());
+  if (!warm)
+    snprintf(mq, sizeof mq, "%u,%u", link_gas_level(), link_smoke_level());
   snprintf(tx, sizeof tx, "ENV:%s,%s,%u\n", th, mq, warm);
 }
 
@@ -292,6 +340,9 @@ void link_task(void)
     t_sht = now;
   }
 
+  if (ps.pending && now - ps.t0 >= PIN_GIVEUP_MS)
+    pin_finish(0, "App chua nhan ma moi");
+
   if (!tx_ready()) return;
 
   uint8_t alarm = (uint8_t)alarm_state();
@@ -302,6 +353,11 @@ void link_task(void)
     strcpy(tx, resq[res_tail]);
     res_tail = (uint8_t)((res_tail + 1) % RES_SLOTS);
     res_count--;
+    tx_send();
+  } else if (ps.pending && (!ps.sent || now - ps.t_send >= PIN_RETRY_MS)) {
+    snprintf(tx, sizeof tx, "PIN:%u,%s,%s\n", ps.seq, ps.old_code, ps.new_code);
+    ps.sent = 1;
+    ps.t_send = now;
     tx_send();
   } else if (ev_count && (!ev_sent || now - t_ev >= EVT_RETRY_MS)) {
     const evt_item_t *e = &evq[0];

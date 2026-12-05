@@ -29,6 +29,13 @@ Monitor chỉ hiện những gì ESP gửi ra.
 
 Server miễn phí trên Render ngủ khi không ai gọi, lần đầu có thể chờ gần một phút.
 
+## Đồng bộ mã cửa với app
+
+- **Đổi trên kit** (menu → Đổi mã): ESP đăng nhập bằng `APP_USER`/`APP_PASS` trong `secrets.h` rồi gọi `POST /api/lock/change-pin`. Chưa điền 2 dòng này thì LCD báo `ESP chua co tai khoan app`.
+- Lần đầu hai bên đang khác mã (app mặc định khác kit): đổi trên app sang mã mong muốn trước, rồi đổi trên kit sang đúng mã đó.
+- **Đổi trên app**: kit chỉ đổi theo khi server đẩy xuống hàng lệnh `uartLine` = `CMD:<id>,SETPIN,<cũ>,<mới>` (`<id>` tối đa 40 ký tự).
+- Lệnh nằm sẵn trên server lúc ESP vừa kết nối (lại) bị bỏ và trả `TIMEOUT`.
+
 ## Giao thức với STM32
 
 Xem `firmware/Core/Inc/link_esp.h`.

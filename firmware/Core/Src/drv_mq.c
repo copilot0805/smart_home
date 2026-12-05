@@ -25,6 +25,20 @@ static uint16_t read_channel(uint32_t channel, uint16_t fallback)
   return value;
 }
 
+/* Trung vi 5 lan doc: bo han cac gai nhieu don le (relay dong, Wi-Fi cua ESP) */
+static uint16_t read_median(uint32_t channel, uint16_t fallback)
+{
+  uint16_t v[5];
+
+  for (int i = 0; i < 5; i++) {
+    uint16_t x = read_channel(channel, fallback);
+    int j = i;
+    while (j > 0 && v[j - 1] > x) { v[j] = v[j - 1]; j--; }
+    v[j] = x;
+  }
+  return v[2];
+}
+
 void mq_task(void)
 {
   static uint32_t t;
@@ -32,8 +46,8 @@ void mq_task(void)
   if (HAL_GetTick() - t < 100) return;
   t = HAL_GetTick();
 
-  buf_smoke[pos] = read_channel(ADC_CHANNEL_4, avg_smoke);
-  buf_gas[pos]   = read_channel(ADC_CHANNEL_5, avg_gas);
+  buf_smoke[pos] = read_median(ADC_CHANNEL_4, avg_smoke);
+  buf_gas[pos]   = read_median(ADC_CHANNEL_5, avg_gas);
   pos = (uint8_t)((pos + 1) % N_AVG);
   if (filled < N_AVG) filled++;
 
