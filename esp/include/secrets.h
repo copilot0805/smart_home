@@ -5,3 +5,5 @@
 #define WIFI_PASS     "cselabc5c6"
 #define API_BASE      "https://smarthome-backend-i7q3.onrender.com"
 #define DEVICE_TOKEN  "sh_user1_hw_token"
+#define APP_USER "user1@smarthome.vn"
+#define APP_PASS "123456"
